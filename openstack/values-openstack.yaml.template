@@ -71,6 +71,14 @@ web:
   #
   # Also cap worker-hpa maxReplicas: the proxy's 600s read timeout only
   # masks saturation, it does not relieve it.
+  #
+  # /tmp on a cinder volume: Passenger buffers queued uploads in /tmp, and a
+  # 2,000-run batch burst took ~22GB (2026-11-29), enough to fill the web
+  # node's disk and evict the web pod. Keep this on for large runs.
+  tmpVolume:
+    enabled: true
+    size: "200Gi"
+    storageClass: "csi-cinder"
   container:
     image: "nrel/openstudio-server:3.8.0-1"
     resources:
