@@ -11,10 +11,15 @@ spec:
       app: {{ .Values.web.name  }}
       release: {{ .Release.Name }}
   strategy:
+    {{- if .Values.web.tmpVolume.enabled }}
+    # the ReadWriteOnce /tmp volume cannot attach to an old and a new pod at once
+    type: Recreate
+    {{- else }}
     type: RollingUpdate
     rollingUpdate:
       maxSurge: 1
       maxUnavailable: 1
+    {{- end }}
   template:
     metadata:
       labels:
@@ -28,6 +33,14 @@ spec:
             image: {{ .Values.web.initContainer.image | default "alpine" | quote }}
             command: ["/bin/sh", "-c", "for i in $(seq 1 300); do nc -zvw1 {{  .Values.db.name  }} {{ .Values.db.container.ports.db_port }} && exit 0 || sleep 3; done; exit 1"]
           {{- include "openstudio.logInit" . | nindent 10 }}
+          {{- if .Values.web.tmpVolume.enabled }}
+          - name: init-tmp-perms
+            image: {{ .Values.web.initContainer.image | default "alpine" | quote }}
+            command: ["/bin/sh", "-c", "chmod 1777 /t"]
+            volumeMounts:
+              - name: web-tmp
+                mountPath: /t
+          {{- end }}
       containers:
         - name:  {{ .Values.web.container.name  }}
           image: {{ include "openstudio.imageWithRegistry" (dict "root" $ "image" .Values.web.container.image) | quote }}
@@ -46,6 +59,10 @@ spec:
               mountPath: "/mnt/openstudio"
             - name: app-logs
               mountPath: /opt/openstudio/server/log
+            {{- if .Values.web.tmpVolume.enabled }}
+            - name: web-tmp
+              mountPath: /tmp
+            {{- end }}
           env:
             - name: OS_SERVER_NUMBER_OF_WORKERS
               value: {{ .Values.web_background.number_of_workers | quote }}
@@ -90,3 +107,8 @@ spec:
         - name: app-logs
           emptyDir:
             sizeLimit: {{ .Values.logs.emptyDirSizeLimit }}
+        {{- if .Values.web.tmpVolume.enabled }}
+        - name: web-tmp
+          persistentVolumeClaim:
+            claimName: {{ .Values.web.name }}-tmp
+        {{- end }}

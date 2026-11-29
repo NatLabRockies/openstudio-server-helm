@@ -300,6 +300,12 @@ web:
   # passenger_max_pool_size: "21"
   # This value is typically between 150 and 400, find this by ssh into web pod and doing `passenger-status`
   passenger_memory_per_process: 250
+  # /tmp on its own volume. Passenger buffers each queued upload request in /tmp (deleted but open, so `du` misses it);
+  # bursts of thousands of run uploads can fill the node's local disk and get the web pod evicted. Enable on large runs.
+  tmpVolume:
+    enabled: false
+    size: "200Gi"
+    storageClass: ""  # empty = cluster default
   container:
     name: "web"
     image: "nrel/openstudio-server:3.8.0-1"
