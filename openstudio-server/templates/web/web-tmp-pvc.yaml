@@ -1,0 +1,18 @@
+{{- if .Values.web.tmpVolume.enabled }}
+# Passenger buffers each queued upload in /tmp; a burst of run uploads can fill the node's disk and evict the web pod.
+kind: PersistentVolumeClaim
+apiVersion: v1
+metadata:
+  name: {{ .Values.web.name }}-tmp
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  {{- with .Values.web.tmpVolume.storageClass }}
+  storageClassName: {{ . }}
+  {{- end }}
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: {{ .Values.web.tmpVolume.size }}
+{{- end }}
