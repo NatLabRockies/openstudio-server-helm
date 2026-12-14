@@ -72,6 +72,11 @@ SKIP_COPY="${SKIP_COPY:-0}"        # 1 = reuse project already staged in the pod
 SKIP_BUNDLE="${SKIP_BUNDLE:-0}"    # 1 = skip bundle install (already done)
 RELOCK_ON_FAILURE="${RELOCK_ON_FAILURE:-0}" # 1 = allow full Gemfile.lock re-resolve in pod as last resort
 BUNDLE_FATAL_RC=86                 # in-pod exit code meaning "bundler failed deterministically"
+# Shared caches on the PVC, outside every lane's REMOTE_ROOT (which each submit wipes), 2026-11-26:
+#   gems:    ${CACHE_ROOT}/bundle/<hash of Gemfile, Gemfile.lock, gemspec>; a changed lock gets a new directory
+#   weather: ${CACHE_ROOT}/weather (only files missing there are uploaded; the stage gets a symlink to it)
+CACHE_ROOT="${CACHE_ROOT:-${PVC_ROOT}/bem-to-surrogate-cache}"
+NO_CACHE="${NO_CACHE:-0}"          # 1 = old behaviour (gems in REMOTE_ROOT/.bundle, weather in the repo tarball)
 
 # Retry a kubectl command a few times with backoff; the apiserver connection
 # (same one port-forward uses) can drop mid-transfer, so treat that as
@@ -105,6 +110,13 @@ RAKE_TASK="${2:-execute_sequential}"
 
 GEM_DIR="$(cd "$GEM_DIR" && pwd)"
 CONFIG_FILE="${GEM_DIR}/configs.yml"
+if [[ "$NO_CACHE" == "1" ]]; then
+  BUNDLE_DIR="${REMOTE_ROOT}/.bundle"
+else
+  BUNDLE_KEY="$(cat "$GEM_DIR/Gemfile" "$GEM_DIR/Gemfile.lock" "$GEM_DIR"/*.gemspec | shasum -a 256 | cut -c1-16)"
+  BUNDLE_DIR="${CACHE_ROOT}/bundle/${BUNDLE_KEY}"
+fi
+WEATHER_CACHE="${CACHE_ROOT}/weather"
 [[ -f "$CONFIG_FILE" ]] || { echo "configs.yml not found at ${CONFIG_FILE}" >&2; exit 1; }
 
 # The batch definitions (parametric_space_Batch*.json / measure_space_Batch*.json)
@@ -209,7 +221,7 @@ for attempt in $(seq 1 "$PREFLIGHT_MAX_ATTEMPTS"); do
   # time (confirmed live: /projects.json succeeded in ~8s while "/" kept
   # timing out at both 5s and 10s). --max-time is generous (20s) since the
   # app can be genuinely this slow under real load, not just unreachable.
-  CODE="$(kubectl exec -n "$NAMESPACE" "$POD" -- curl -s -o /dev/null --max-time 20 -w "%{http_code}" "${IN_CLUSTER_SERVER_URI}/projects.json" 2>/dev/null || true)"
+  CODE="$(kubectl exec -n "$NAMESPACE" "$POD" -- curl -s -o /dev/null --max-time 150 -w "%{http_code}" "${IN_CLUSTER_SERVER_URI}/projects.json" 2>/dev/null || true)"
   # curl prints "000" (not a real status line) when the connection itself
   # times out/refuses/fails -- that must NOT count as success, even though
   # it's numeric. Any genuine HTTP response (even a 4xx/5xx from the app)
@@ -289,7 +301,35 @@ cleanup_remote_tmp() {
   kubectl exec -n "$NAMESPACE" "$POD" -- rm -rf "$REMOTE_TMP" >/dev/null 2>&1 || true
 }
 trap cleanup_remote_tmp EXIT
-echo "=== Preparing remote directories ==="
+REPO_EXCLUDES=(--exclude='.bundle' --exclude='outputs' --exclude='spec/integration'
+  --exclude='.venv' --exclude='venv' --exclude='__pycache__' --exclude='*.pyc'
+  --exclude='*/tests/output' --exclude='*/tests/run' --exclude='node_modules'
+  --exclude='tmp' --exclude='tmp_analysis' --exclude='sweep_results' --exclude='SR1' --exclude='notebook'
+  --exclude='.git' --exclude='.DS_Store')
+[[ "$NO_CACHE" == "1" ]] || REPO_EXCLUDES+=(--exclude=./spec/files/weather)
+# Stage re-use (2026-11-26): an unchanged repo (same tar stream hash as this lane's last stage) keeps the lane's stage
+# and re-stages only the project folder. REUSE_STAGE=0 forces the full wipe.
+# the weather folder is outside the tar (cached), so its file names and sizes join the hash: a new file forces a full stage
+# The project name is not part of the hash, so a change of project keeps the stage (run 8, 2026-12-04): the sequencer
+# writes project_name in configs.yml at each change, and on a kept stage this script writes it in the pod's copy.
+# The top folder is not in the tar stream (its time changes when configs.yml is replaced), only what is in it.
+# configs.yml joins the hash by its content without the project_name line, so each other change in it forces a full stage.
+repo_sha() {  # $1 = the gem checkout
+  { ( cd "$1" && ls -A | grep -vxE 'configs\.yml(\.tmp)?' | sed 's|^|./|' ) |
+      COPYFILE_DISABLE=1 tar --no-xattrs -cf - -C "$1" "${REPO_EXCLUDES[@]}" -T -
+    grep -vE '^[[:space:]]+project_name:' "$1/configs.yml"
+    ( cd "$1/spec/files/weather" && for f in *; do echo "$f $(($(wc -c < "$f")))"; done ); } | shasum -a 256 | cut -c1-32
+}
+REPO_SHA="$(repo_sha "$GEM_DIR")"
+REUSE=0
+if [[ "${REUSE_STAGE:-1}" == "1" && "$NO_CACHE" != "1" ]]; then
+  old_sha="$(kubectl exec -n "$NAMESPACE" "$POD" -- bash -c "[ -f '${REMOTE_ROOT}/Rakefile' ] && cat '${STATE_DIR}/repo.sha' 2>/dev/null" | tr -d '\r\n' || true)"
+  [[ -n "$old_sha" && "$old_sha" == "$REPO_SHA" ]] && REUSE=1
+fi
+echo "=== Preparing remote directories (repo ${REPO_SHA:0:12}, reuse stage: ${REUSE}) ==="
+# Run 8 sequencer: each submit of a lane is a new set of batches, so the submit state of the last group must not come back
+# (with a reused stage it made "9 batch file(s) in pod (expected 5)" and the submit stopped).
+retry_kubectl kubectl exec -n "$NAMESPACE" "$POD" -- bash -c "rm -rf '${STATE_DIR}/submitted' '${STATE_DIR}/osa_submit_manifest.jsonl' '${REMOTE_ROOT}/outputs/${PROJECT_NAME}/submitted' '${REMOTE_ROOT}/outputs/${PROJECT_NAME}/osa_submit_manifest.jsonl'"
 # Keep the submit manifest and already-submitted batch files across a re-stage
 # so a rerun after eviction resumes instead of starting from zero. Merge-copy
 # (never delete saved state first) and fail hard: the wipe below must not run
@@ -311,7 +351,12 @@ fi
 # interrupted earlier run; stop those first, then wipe. The [c] keeps pkill from
 # matching (and SIGTERMing, exit 143) its own bash -c command line.
 kubectl exec -n "$NAMESPACE" "$POD" -- bash -c "pkill -f '[c]at ${REMOTE_ROOT}.chunks' 2>/dev/null; sleep 1; true" || true
-retry_kubectl kubectl exec -n "$NAMESPACE" "$POD" -- rm -rf "$REMOTE_ROOT"
+if [[ "$REUSE" == "1" ]]; then
+  # all of outputs: a kept stage can hold the folder of the project before this one
+  retry_kubectl kubectl exec -n "$NAMESPACE" "$POD" -- rm -rf "${REMOTE_ROOT}/outputs"
+else
+  retry_kubectl kubectl exec -n "$NAMESPACE" "$POD" -- rm -rf "$REMOTE_ROOT"
+fi
 # Drop chunk dirs orphaned by hard-killed/evicted earlier runs (older than 12h).
 kubectl exec -n "$NAMESPACE" "$POD" -- bash -c \
   'find "$(dirname "$1")" -maxdepth 1 -name "$(basename "$1").chunks.*" -mmin +720 -exec rm -rf {} + 2>/dev/null; true' _ "$REMOTE_ROOT" || true
@@ -338,24 +383,55 @@ copy_tarball_to_pod() {
     'set -o pipefail; cat "$1"/"$2"_* | tar -xzf - -C "$3" && rm -f "$1"/"$2"_*' _ "$REMOTE_TMP" "$label" "$REMOTE_ROOT"
 }
 
+if [[ "$REUSE" != "1" ]]; then
 echo "=== Packing repo (excluding .bundle, outputs, spec/integration, tmp, tmp_analysis, sweep_results, SR1, notebook, .git) ==="
 # COPYFILE_DISABLE stops macOS tar from emitting AppleDouble "._*" resource
 # files, which otherwise litter the pod and confuse Dir globs.
 REPO_TARBALL="$(mktemp -t bem_to_surrogate_XXXX).tar.gz"
-COPYFILE_DISABLE=1 tar --no-xattrs -czf "$REPO_TARBALL" -C "$GEM_DIR" \
-  --exclude='.bundle' --exclude='outputs' --exclude='spec/integration' \
-  --exclude='.venv' --exclude='venv' --exclude='__pycache__' --exclude='*.pyc' \
-  --exclude='*/tests/output' --exclude='*/tests/run' --exclude='node_modules' \
-  --exclude='tmp' --exclude='tmp_analysis' --exclude='sweep_results' --exclude='SR1' --exclude='notebook' \
-  --exclude='.git' --exclude='.DS_Store' .
+COPYFILE_DISABLE=1 tar --no-xattrs -czf "$REPO_TARBALL" -C "$GEM_DIR" "${REPO_EXCLUDES[@]}" .
 copy_tarball_to_pod "$REPO_TARBALL" repo
+
+if [[ "$NO_CACHE" != "1" ]]; then
+  echo "=== Weather cache: upload files missing in ${WEATHER_CACHE}, link it into the stage ==="
+  have="$(retry_kubectl kubectl exec -n "$NAMESPACE" "$POD" -- bash -c \
+    "mkdir -p '${WEATHER_CACHE}' && cd '${WEATHER_CACHE}' && find . -maxdepth 1 -type f -printf '%f %s\\n'" | tr -d '\r')"
+  WLIST="$(mktemp -t bem_to_surrogate_wlist_XXXX)"
+  ( cd "${GEM_DIR}/spec/files/weather" && for f in *; do
+      [ -f "$f" ] || continue
+      grep -qxF "$f $(($(wc -c < "$f")))" <<<"$have" || echo "$f"
+    done ) > "$WLIST"
+  echo "  -> $(wc -l < "$WLIST" | tr -d ' ') weather file(s) to upload"
+  if [ -s "$WLIST" ]; then
+    WTARBALL="$(mktemp -t bem_to_surrogate_w_XXXX).tar.gz"
+    COPYFILE_DISABLE=1 tar --no-xattrs -czf "$WTARBALL" -C "${GEM_DIR}/spec/files/weather" -T "$WLIST"
+    WREMOTE="${CACHE_ROOT}/weather.incoming.$$"
+    REMOTE_ROOT_SAVED="$REMOTE_ROOT"; REMOTE_ROOT="$WREMOTE"  # copy_tarball_to_pod extracts into REMOTE_ROOT
+    retry_kubectl kubectl exec -n "$NAMESPACE" "$POD" -- mkdir -p "$WREMOTE"
+    copy_tarball_to_pod "$WTARBALL" weather
+    REMOTE_ROOT="$REMOTE_ROOT_SAVED"
+    # whole files only: move each extracted file into the cache (same filesystem, atomic rename)
+    retry_kubectl kubectl exec -n "$NAMESPACE" "$POD" -- bash -c \
+      'set -e; cd "$1"; for f in *; do mv -f "$f" "$2/$f"; done; cd /; rmdir "$1"' _ "$WREMOTE" "$WEATHER_CACHE"
+  fi
+  rm -f "$WLIST"
+  retry_kubectl kubectl exec -n "$NAMESPACE" "$POD" -- bash -c \
+    "mkdir -p '${REMOTE_ROOT}/spec/files' && rm -rf '${REMOTE_ROOT}/spec/files/weather' && ln -s '${WEATHER_CACHE}' '${REMOTE_ROOT}/spec/files/weather' && ls '${REMOTE_ROOT}/spec/files/weather/' | wc -l"
+fi
+
+retry_kubectl kubectl exec -n "$NAMESPACE" "$POD" -- bash -c "mkdir -p '${STATE_DIR}' && echo '${REPO_SHA}' > '${STATE_DIR}/repo.sha'"
+else
+  echo "=== Repo unchanged: stage kept (only the project folder is re-staged) ==="
+fi
 
 echo "=== Packing project dir outputs/${PROJECT_NAME} (${BATCH_COUNT} batch files) ==="
 # Stale osa_workflow* artifacts from earlier runs are excluded; sequential mode
+# The run-weather folder (rebuilt per batch from spec/files/weather by _refresh_weather_dir_for_batch, 173 MB) and the
+# local logs are excluded too (2026-11-26).
 # regenerates each batch's OSA immediately before submitting it.
 PROJ_TARBALL="$(mktemp -t bem_to_surrogate_proj_XXXX).tar.gz"
 COPYFILE_DISABLE=1 tar --no-xattrs -czf "$PROJ_TARBALL" -C "$GEM_DIR" \
   --exclude='.DS_Store' --exclude='osa_workflow*' --exclude='osa_submit_manifest.jsonl' \
+  --exclude="outputs/${PROJECT_NAME}/weather" --exclude='*.log' \
   "outputs/${PROJECT_NAME}"
 copy_tarball_to_pod "$PROJ_TARBALL" proj
 
@@ -410,6 +486,7 @@ root = '${REMOTE_ROOT}'
   et['os_meta_path'] = '${OS_META_PATH}'
   et['ruby_path']    = nil
   if (ps = cfg['project_structure'])
+    ps['project_name'] = '${PROJECT_NAME}'  # a kept stage has the configs.yml of the stage before
     ps['dir_output']   = File.join(root, 'outputs')
     ps['dir_measures'] = File.join(root, 'lib', 'measures')
     ps['dir_weather']  = File.join(root, 'spec', 'files', 'weather')
@@ -449,7 +526,14 @@ else
   echo "=== bundle install in jump pod (this can take several minutes) ==="
   RETRY_STOP_RC="$BUNDLE_FATAL_RC" retry_kubectl kubectl exec -n "$NAMESPACE" "$POD" -- bash -lc "
 cd '${REMOTE_ROOT}' || exit ${BUNDLE_FATAL_RC}
-export BUNDLE_PATH='${REMOTE_ROOT}/.bundle' BUNDLE_WITHOUT=native_ext
+mkdir -p '${BUNDLE_DIR}'
+for i in \$(seq 1 1080); do  # wait up to 90 min: a first install into an empty cache is slow on this NFS
+  mkdir '${BUNDLE_DIR}.lock' 2>/dev/null && break
+  [ -n \"\$(find '${BUNDLE_DIR}.lock' -maxdepth 0 -mmin +90 2>/dev/null)\" ] && rmdir '${BUNDLE_DIR}.lock'
+  sleep 5
+done
+trap \"rmdir '${BUNDLE_DIR}.lock' 2>/dev/null\" EXIT
+export BUNDLE_PATH='${BUNDLE_DIR}' BUNDLE_WITHOUT=native_ext
 log=\$(mktemp)
 relocked_all=0
 for pass in 1 2 3 4 5 6; do
@@ -504,7 +588,7 @@ fi
 
 echo "=== Verifying Rakefile + configs load under bundler ==="
 retry_kubectl kubectl exec -n "$NAMESPACE" "$POD" -- bash -lc \
-  "cd '${REMOTE_ROOT}' && export BUNDLE_PATH='${REMOTE_ROOT}/.bundle' BUNDLE_WITHOUT=native_ext && bundle exec rake -T > /dev/null" \
+  "cd '${REMOTE_ROOT}' && export BUNDLE_PATH='${BUNDLE_DIR}' BUNDLE_WITHOUT=native_ext && bundle exec rake -T > /dev/null" \
   || { echo "Rakefile failed to load in pod" >&2; exit 1; }
 
 # Resume support: delete empty stub analyses and hide batches the server already
@@ -520,6 +604,14 @@ if [[ "$REMAINING" == "0" ]]; then
 fi
 
 LOG_FILE="${REMOTE_ROOT}/${RAKE_TASK}.log"
+# SERIAL_START=1: load serial_batch_run_start.rb into the rake (and openstudio_meta) processes, so the batch_run start
+# waits for the lhs data points. Needed only with more than one analysis_wrappers worker (REPORT.md "Wave 23").
+RUBYOPT_EXPORT=""
+if [ "${SERIAL_START:-0}" = "1" ]; then
+  retry_kubectl kubectl cp "$(dirname "$0")/serial_batch_run_start.rb" "${NAMESPACE}/${POD}:${REMOTE_ROOT}/serial_batch_run_start.rb"
+  RUBYOPT_EXPORT=" RUBYOPT='-r${REMOTE_ROOT}/serial_batch_run_start.rb'"
+  echo "=== SERIAL_START=1: batch_run start waits for the lhs data points ==="
+fi
 echo "=== Launching 'bundle exec rake ${RAKE_TASK}' detached in jump pod ==="
 # NOTE: this step is deliberately NOT just `retry_kubectl kubectl exec ...`.
 # Observed live: the remote command can genuinely succeed (it echoes
@@ -563,7 +655,7 @@ for attempt in $(seq 1 "$MAX_RETRIES"); do
     kubectl exec -n "$NAMESPACE" "$POD" -- bash -c 'mv -f "$1" "$1.$(date +%s).old" 2>/dev/null || true' _ "$LOG_FILE" || true
   fi
   if with_timeout 30 kubectl exec -n "$NAMESPACE" "$POD" -- bash -lc \
-    "cd '${REMOTE_ROOT}' && export BUNDLE_PATH='${REMOTE_ROOT}/.bundle' BUNDLE_WITHOUT=native_ext ALLOW_STALE='${ALLOW_STALE:-1}' && (setsid nohup bundle exec rake ${RAKE_TASK} > '${LOG_FILE}' 2>&1 < /dev/null & echo \$! > '${LOCK_FILE}') ; echo started" \
+    "cd '${REMOTE_ROOT}' && export BUNDLE_PATH='${BUNDLE_DIR}' BUNDLE_WITHOUT=native_ext OSA_SUBMIT_TIMEOUT_SECONDS='${OSA_SUBMIT_TIMEOUT_SECONDS:-3600}' ALLOW_STALE='${ALLOW_STALE:-1}'${RUBYOPT_EXPORT} && (setsid nohup bundle exec rake ${RAKE_TASK} > '${LOG_FILE}' 2>&1 < /dev/null & echo \$! > '${LOCK_FILE}') ; echo started" \
     2>&1 | tee /dev/stderr | grep -q "^started$"; then
     LAUNCHED=1
     break
