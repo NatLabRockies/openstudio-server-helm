@@ -319,6 +319,13 @@ worker_hpa:
   # once. Scale-up speed is unaffected. Trade-off: excess worker capacity
   # is released more slowly after a workload drop-off.
   scaleDownPolicyValue: 50
+  # Scale-down stabilization window (seconds). Scale-up has its own window
+  # (scaleUpStabilizationWindowSeconds), so this one only delays scale-down.
+  # Live since 2026-12-01: the chart default (3600) kept thousands of idle
+  # workers for an hour after a run. Trade-off: a pod shed while its
+  # simulation is still running fails that datapoint (no requeue in this
+  # build), so raise it again before a run whose CPU dips below target.
+  stabilizationWindowSeconds: 60
 
 # Load balancer configuration
 # PROVIDER-SPECIFIC (openstack): disabled by default. The chart-managed
