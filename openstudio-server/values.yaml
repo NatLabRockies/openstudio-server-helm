@@ -168,7 +168,6 @@ nfs-server-provisioner:
     # provisioner is actually tested against.
     mountOptions:
       - vers=3
-      - sync
 db:
   name:  "db"
   label: "db"
